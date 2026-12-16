@@ -1,267 +1,166 @@
-# Cross-Domain Intrusion Detection with XGBoost
+# Cross-Domain Intrusion Detection with XGBoost and Few IoT Labels
 ## Project Summary for Professor Presentation
 
----
-
-## 1. Problem Statement
-
-**Goal**: Build an Intrusion Detection System (IDS) that transfers knowledge from **traditional network traffic datasets** (CIC-IDS 2017, CIC-IDS 2018) to **IoT network traffic** (CICIoT2023).
-
-**Core Challenge**: 
-- Source domains (2017, 2018): Traditional IT network traffic with 77+ features
-- Target domain (IoT 2023): IoT network traffic with different feature space
-- **Only 7 features overlap** across all three domains
-
-**Why this matters**: IoT devices are proliferating but labeled IoT attack data is scarce. Cross-domain transfer learning enables leveraging abundant labeled IT network data for IoT intrusion detection.
+*All numbers below come from the Colab runs in `results_colab/` (3 seeds: 42, 43, 44) and from `scripts/analyze_predictions.py` (2026-12-08). They are descriptive: three seeds are too few for significance tests (see `docs/ANALYSIS_PLAN.md`).*
 
 ---
 
-## 2. The Seven Shared Features (Canonical Feature Set)
+## 1. Research question
 
-| Feature | Description | Domain Mapping |
-|---------|-------------|----------------|
-| `flow_packets_per_second` | Total packets per second in flow | Flow Bytes/s / Flow Duration |
-| `forward_packets_per_second�` | Forward direction packets per second | Fwd Packets/s |
-| `backward_packets_per_second` | Backward direction packets per second | Bwd Packets/s |
-| `packet_length_min` | Minimum packet length in flow | Min Packet Length |
-| `packet_length_mean` | Mean packet length in flow | Mean Packet Length |
-| `packet_length_max` | Maximum packet length in flow | Max Packet Length |
-| `packet_length_std` | Std deviation of packet lengths | Std Packet Length |
+With only a handful of labeled IoT flows (K benign + K attack), does adding labeled enterprise traffic (CIC-IDS2017 / CIC-IDS2018) help XGBoost detect attacks on IoT traffic (CICIoT2023)? And if it helps, is the gain in **ranking** (separating benign from attack) or only in the **operating point** (where the decision threshold lands)?
 
-**Critical Design Decision**: Feature mapping is **explicit and auditable** — no heuristic/string matching. Each domain has explicit column names in `config/feature_mapping.json`.
+- Source and target use different feature extractors (CICFlowMeter vs. the CICIoT2023 extractor); only **7 candidate feature pairs** are mapped by name.
+- The IoT DEV set is **97.65% attack**; benign traffic is the minority.
 
 ---
 
-## 3. Experimental Protocol (The Rigorous Core)
+## 2. The seven mapped features (`config/feature_mapping.json`)
 
-### Data Separation: DEV vs SUPPLEMENTARY_TEST
-```
-IoT Data (CICIoT2023)
-├── DEV (Development) ──────────────────► Used for: training, threshold selection, model comparison, hyperparameter tuning
-└── SUPPLEMENTARY_TEST (Final Holdout) ─► Used ONCE: frozen model evaluation only
-```
+| Canonical name | CIC-IDS2017 | CIC-IDS2018 | CICIoT2023 |
+|---|---|---|---|
+| `flow_packets_per_second` | `Flow_Packets/s` | `Flow Pkts/s` | `Rate` |
+| `forward_packets_per_second` | `Fwd_Packets/s` | `Fwd Pkts/s` | `Srate` |
+| `backward_packets_per_second` | `Bwd_Packets/s` | `Bwd Pkts/s` | `Drate` |
+| `packet_length_min` | `Min_Packet_Length` | `Pkt Len Min` | `Min` |
+| `packet_length_mean` | `Packet_Length_Mean` | `Pkt Len Mean` | `AVG` |
+| `packet_length_max` | `Max_Packet_Length` | `Pkt Len Max` | `Max` |
+| `packet_length_std` | `Packet_Length_Std` | `Pkt Len Std` | `Std` |
 
-### Protocol Rules (Strict Enforcement)
-| Rule | Enforcement |
-|------|-------------|
-| **No SUPPLEMENTARY_TEST during development** | CLI `evaluate-final` command requires a frozen model artifact |
-| **One-shot final evaluation** | `freeze` command locks model; `evaluate-final` runs exactly once |
-| **Threshold fixed on DEV validation** | Cost-optimal threshold selected on source validation, never retuned |
-| **Train-median imputation only** | Test/DEV/SUPPLEMENTARY imputed using **only training medians** |
-| **SHA256 provenance tracking** | Every artifact records: data hash, mapping hash, config hash, code hash |
+**Audit finding: the mapping is semantically weak.**
+- IoT packet lengths are full frame sizes (minimum 42 B for UDP, 54 B for TCP); CIC lengths are payload only (median 0 B in 2018). The four length features differ by a header offset.
+- `Drate` is 0 in every IoT row checked; `Rate` and `Srate` have identical quantiles. In practice the target sees about 5 distinct features.
+- Other candidates (`Number`, `Weight`, `IAT`, `Header_Length`, `flow_duration`) are constant, artefactual or defined differently in CICIoT2023, so they were not added.
 
-### Cost-Sensitive Learning
-- **False Positive cost = 100** (alert fatigue, analyst time)
-- **False Negative cost = 1** (missed attack)
-- **Threshold selection**: Minimize expected cost on validation set
-- **Abstention mechanism**: Reject uncertain predictions (target 90% acceptance rate)
+This explains the zero-shot failure in E3 (below).
 
 ---
 
-## 4. Experimental Stages (E0–E8)
+## 3. Protocol
 
-| Stage | Name | Purpose | Key Innovation |
-|-------|------|---------|----------------|
-| **E0** | Smoke Test | Verify pipeline runs end-to-end | Sanity check |
-| **E1** | In-Domain Baselines | Train/test on same domain (2017, 2018, IoT) | Native features (77+) vs mapped (7) |
-| **E2** | Related Domain | 2017↔2018 cross-domain | Explicit feature mapping + normalization |
-| **E3** | Heterogeneous | 2017→IoT, 2018→IoT | 7 shared features only |
-| **E4** | Multi-Source | 2017+2018 → IoT | Pooled, weighted, adaptive source combination |
-| **E5** | Sensitivity | XGBoost tree depth sweep on E3 | Depth 3, 6, 9 comparison |
-| **E6** | Drift Robustness | Label-free measurement drift | Perturb features ±5-20%, measure degradation |
-| **E7** | Budgeted Adaptation | Few-shot: K labeled IoT samples per class | K=0,1,2,5,10,20,50,100 |
-| **E8** | Improvements | Feature engineering + calibration + TTA + Hybrid DANN+XGBoost | Best-of-all-worlds comparison |
+- **IoT DEV split per seed:** stratified 60% adaptation pool / 40% holdout. All methods, sources and budgets of a seed share the same holdout.
+- **Label budget:** K benign + K attack from the pool (K = 10, 50, 200), nested across K. `source_only` uses no IoT labels.
+- **Threshold:** fixed at 0.5 in the main configs; never tuned on holdout labels.
+- **Cost:** FP = 100, FN = 1. This ratio is an assumption of the study, not a measured operational cost.
+- **SUPPLEMENTARY set** (`ciciot2023_supplementary_test.csv`): never read by E0–E6/E8. Used once by E7 after locking the configuration with code/data hashes. It was examined in a previous project, so E7 is **supplementary evidence, not an independent holdout**.
+- **Provenance:** every run is an immutable snapshot with SHA-256 of inputs, code, config, CSVs and predictions; `results/current/<stage>.csv` can be rolled back.
+- **Known limitation:** splits are by row, not by device/session/time; flows of one attack session can appear in both pool and holdout.
 
 ---
 
-## 5. Adaptation Methods (E4, E7, E8)
+## 4. Stages (E0–E8)
 
-### Core Methods
-| Method | Description | When to Use |
-|--------|-------------|-------------|
-| `source_only` | Train only on source (2017/2018) | Baseline, no target labels |
-| `target_only` | Train only on K labeled target samples | When target labels abundant |
-| `pooled` | Concatenate source + target, equal weight | Simple combination |
-| `weighted` | α·target + (1-α)·source (α∈(0,1)) | Controlled target influence |
+| Stage | Purpose |
+|---|---|
+| E0 | Data audit: mapped features and label prevalence |
+| E1 | In-domain baselines (2017, 2018, IoT DEV) with LR, RF, XGBoost |
+| E2 | Related-domain transfer 2017 → 2018 and 2018 → 2017 |
+| E3 | Zero-shot 2017 → IoT and 2018 → IoT |
+| **E4** | **Main study:** K labels per class; `source_only`, `target_only`, `pooled`, `weighted`, `weighted_adaptive`, `self_training`, `weighted_calibrated` |
+| E5 | Sensitivity to the IoT weight α in `weighted` (2018, K = 50) |
+| E6 | Measurement-drift stress test: rate/length features × (1 ± ε) (not an adversarial attack) |
+| E7 | One locked evaluation on IoT SUPPLEMENTARY (legacy methods only) |
+| E8 | Ablations: feature engineering, adaptive weighting, self-training, shallower XGBoost; optional DANN hybrid |
 
-### Advanced Methods (E7/E8)
-| Method | Description |
-|--------|-------------|
-| `weighted_adaptive` | Source weight ∝ 1/density in target feature space (KDE) |
-| `self_training` | Pseudo-label confident target predictions, retrain |
-| `hybrid_dann_xgb` | Domain-Adversarial Neural Network → frozen encoder → XGBoost |
-
----
-
-## 6. Key Technical Innovations
-
-### 1. Strict Provenance & Reproducibility
-```python
-# Every artifact includes:
-{
-  "data_sha256": "...",
-  "mapping_sha256": "...", 
-  "config_sha256": "...",
-  "code_sha256": "...",
-  "seed": 42,
-  "protocol": "strict_dev_supplementary_separation"
-}
-```
-
-### 2. Cost-Sensitive Threshold Selection
-```python
-def select_threshold(y_val, scores_val):
-    # FP_cost=100, FN_cost=1
-    costs = fp_cost * FPR + fn_cost * FNR * prevalence
-    return threshold_minimizing_cost
-```
-
-### 3. Abstention/Rejection Rule
-```python
-# Predict 1 if p > threshold + margin
-# Predict 0 if p < threshold - margin  
-# ABSTAIN otherwise (target 90% acceptance)
-```
-
-### 4. Hybrid DANN+XGBoost (Optional, requires PyTorch)
-- **DANN encoder**: Learns domain-invariant representations
-- **Gradient reversal**: Encoder maximizes domain confusion
-- **Frozen encoder → XGBoost**: Best of both worlds
-- **CPU minibatches**, fixed epochs, no early stopping on holdout
-
-### 5. Feature Engineering (E8)
-- Ratios: `fwd/bwd packets`, `fwd/bwd bytes`, `packet_rate/byte_rate`
-- Interactions: `length_std × packet_rate`, `length_range × packet_rate`
-- Log transforms for heavy-tailed features
-
-### 6. Test-Time Adaptation (TTA)
-- **Entropy minimization**: Adapt batch norm to target distribution
-- **Self-training**: Pseudo-label confident predictions, retrain
+Methods:
+- `weighted`: class balance within each domain, then the IoT labels receive a fixed share α = 0.5 of the total weight.
+- `weighted_adaptive`: also reweights source rows by a target-budget uncertainty heuristic (or a logistic domain-discriminator density ratio in E8).
+- `self_training`: adds confident pseudo-labels from the unlabeled adaptation pool (not from the holdout).
+- `weighted_calibrated`: reserves ⌈0.3·K⌉ labels per class for sigmoid calibration.
 
 ---
 
-## 7. How to Run Experiments
+## 5. Results
 
-### Prerequisites
-```bash
-# Install
-pip install -e .
-# Optional hybrid (DANN)
-pip install -e ".[hybrid]"
-```
+### 5.1 Context (E1–E3, XGBoost, mean of 3 seeds)
 
-### Data Preparation
-```bash
-# Prepare source domains (2017, 2018)
-python -m ids_xgb.cli prepare-source --domain 2017 --raw-dir /data --output data/cicids2017_balanced_77feats.csv
+| Scenario | Macro-F1 | AUROC | Reading |
+|---|---:|---:|---|
+| E1 in-domain 2017 / 2018 / IoT | 0.999 / 0.882 / 0.964 | 1.000 / 0.986 / 1.000 | Each domain is learnable with its own labels |
+| E2 2017 → 2018 / 2018 → 2017 | 0.188 / 0.478 | 0.693 / 0.551 | Even related CIC datasets transfer poorly |
+| E3 2017 → IoT / 2018 → IoT | 0.026 / 0.363 | 0.623 / **0.258** | Zero-shot fails; 2018 → IoT ranking is *inverted* |
 
-# Prepare IoT with DEV/SUPPLEMENTARY split
-python -m ids_xgb.cli prepare-iot --raw-dir /data --dev-output data/ciciot2023_dev.csv --supplementary-output data/ciciot2023_supplementary_test.csv
-```
+### 5.2 Main study E4 (source 2018; expected cost per 1,000 flows at 97.65% attack prevalence, FP:FN = 100:1)
 
-### Core Pipeline (E0-E6)
-```bash
-# E1-E4 Matrix
-python -m ids_xgb.cli matrix --scenario all --data-dir data --out results/matrix
+"Oracle" is the cost at the best threshold chosen *with holdout labels*. It is a diagnostic of ranking quality, not a result any method can achieve. The best constant policy (flag everything) costs 976.5.
 
-# E5 Sensitivity (depth sweep)
-python -m ids_xgb.cli sensitivity --data-dir data --out results/sensitivity
+| K | Method | AUROC | FPR @0.5 | Cost @0.5 | Cost @oracle |
+|---:|---|---:|---:|---:|---:|
+| 10 | `target_only` | 0.929 | 19.7% | 562.2 | 232.8 |
+| 10 | `weighted` | 0.953 | 2.7% | **248.2** | 239.5 |
+| 50 | `target_only` | 0.975 | 3.7% | 164.4 | 113.2 |
+| 50 | `weighted` | 0.983 | 1.0% | **114.9** | 111.1 |
+| 200 | `target_only` | 0.988 | 2.5% | 100.5 | 72.7 |
+| 200 | `weighted` | 0.988 | 1.3% | **76.0** | 69.6 |
 
-# E6 Drift
-python -m ids_xgb.cli drift --run results/matrix/E3_18toIoT_xgboost_s42 --iot-dev data/ciciot2023_dev.csv --out results/drift
-```
+With source 2017, `weighted` costs 335.9 / 133.1 / 86.5 at K = 10 / 50 / 200 (oracle 250.0 / 117.0 / 78.3).
 
-### Budgeted Adaptation (E7)
-```bash
-python -m ids_xgb.cli fewshot --source 2018 --k-list 0 1 2 5 10 20 50 100 --methods source_only weighted self_training --out results/fewshot
-```
+**Main finding: the source data mainly moves the operating point.**
+- At the fixed 0.5 threshold, `weighted` cuts cost versus `target_only` by 24–56% with source 2018 and 14–40% with source 2017, mostly by cutting false alarms.
+- At the oracle threshold the two are within 8% at every K; with source 2017 `target_only` is slightly better at every K. Twenty IoT labels already rank almost as well as twenty labels plus a full source dataset.
+- The sign of the "benefit" depends on the deployment assumptions. At the same prevalence but FP:FN = 1:1, `weighted` is *worse* than `target_only` at 0.5 (+81 per 1,000 flows at K = 10), and neither beats flagging everything (23.5).
 
-### Improvements (E8)
-```bash
-python -m ids_xgb.cli improvements --source 2018 --config config/E8_improved.json --out results/E8
-```
+**Other E4/E8 observations**
+- `pooled` (no domain balancing) is much worse: 778.9 at K = 10 with source 2018, because the source dominates.
+- `self_training` and `weighted_adaptive` track `weighted` closely, with no consistent gain.
+- A shallower `target_only` (E8: depth 3, 200 trees) beats the default (depth 6, 500 trees): 500.8 vs. 562.2 at K = 10. The default baseline is over-fitted at small K, so baselines need tuning before claiming a gain.
+- Engineered features gave mixed results in E8. They were better for source 2017 at K = 10 (216.2 vs. 371.8, only 2 seeds available) and worse or equal elsewhere (for example 380.8 vs. 279.1 for 2018 at K = 10).
+- 13 of 246 Colab runs (1 in E4, 12 in E8) lack `predictions.npz` in the local copy of `results_colab/`; the analysis skips them and lists them in `analysis_manifest.json`.
 
-### Final Evaluation (ONE SHOT ONLY)
-```bash
-# 1. Freeze selected model (e.g., from E8)
-python -m ids_xgb.cli freeze --run results/E8/weighted_fe_calibrated --out models/final
+### 5.3 E5 – E7
 
-# 2. ONE evaluation on untouched SUPPLEMENTARY_TEST
-python -m ids_xgb.cli evaluate-final --frozen models/final --iot-supplementary data/ciciot2023_supplementary_test.csv --out results/final
+- **E5 (2018, K = 50):** cost decreases as the IoT share α grows (16,117 → 13,833 total cost for α = 0.10 → 0.75). Source data helps less as it gets more weight.
+- **E6 (2018, K = 50):** `weighted` is more fragile to measurement drift than `target_only`. Macro-F1 falls 0.648 → 0.184 for +20% drift, versus 0.671 → 0.457.
+- **E7 (SUPPLEMENTARY, one run, seed 42, 2018, `weighted`, K = 50):** Macro-F1 0.647, AUROC 0.981, FPR 0.9%, FNR 9.1%. This is a single seed on a non-independent set, so it is supplementary only.
+
+---
+
+## 6. Contribution (as currently supported)
+
+1. **A reproducible few-label cross-domain IDS protocol**: nested label budgets, shared holdouts, cost-based reporting, hashed snapshots and a locked one-shot evaluation.
+2. **An audit of name-based feature mapping** between CICFlowMeter and CICIoT2023: payload vs. frame length, dead and duplicate features. This explains zero-shot failure.
+3. **A decomposition of transfer gain into ranking and operating point**, showing that the apparent benefit of enterprise data at a fixed threshold is mostly an operating-point effect.
+
+Not claimed: a new adaptation algorithm. The adaptation methods used are standard and none improved consistently on `weighted`.
+
+---
+
+## 7. Next steps (before the final report)
+
+- 10 seeds and K = 5/10/20/50/100/200, with paired Wilcoxon tests and Holm correction (pre-registered in `docs/ANALYSIS_PLAN.md`).
+- Fair baselines: a small-K-tuned `target_only` and XGBoost fine-tuning (source model, then boosting on IoT labels).
+- A threshold policy that uses only the label budget: estimate the IoT attack prevalence from unlabeled flows, then set the Bayes threshold for the chosen costs.
+- Longer term: re-extract all datasets from PCAP with one extractor, and split by device and time.
+
+---
+
+## 8. How to run
+
+```powershell
+python -m pip install -e ".[test]"
+python -m pytest -q
+
+python scripts/E0_data_audit.py --data-dir data/processed
+python scripts/E4_fewshot.py --data-dir data/processed            # likewise E1–E6, E8
+python -m ids_xgb.pipeline list                                    # run registry
+
+# Post-hoc analysis of saved predictions (no training)
+python scripts/analyze_predictions.py --run results_colab/runs/<E4-run> --run results_colab/runs/<E8-run> `
+    --baseline E4:target_only --out results/analysis/<name>
+
+# E7 only after locking the configuration
+python -m ids_xgb.pipeline lock-final --config config/E7_final_evaluation_locked.json --data-dir data/processed --reason "..."
+python scripts/E7_final.py --config config/E7_final_evaluation_locked.json --data-dir data/processed
 ```
 
 ---
 
-## 8. Expected Results Summary
+## 9. Key files
 
-| Scenario | Expected Macro F1 | Key Insight |
-|----------|-------------------|-------------|
-| E1 In-Domain (2017, 2018) | >0.95 | Strong baseline on native features |
-| E1 In-Domain (IoT) | >0.90 | IoT is learnable with own data |
-| E2 Related (17↔18) | >0.85 | High transfer between similar domains |
-| E3 Heterogeneous (18→IoT) | ~0.60-0.70 | 7 features insufficient alone |
-| E4 Multi-Source + Weighted | ~0.70-0.75 | Combining sources helps |
-| E7 Few-Shot (K=10-20) | ~0.75-0.80 | Small target budget helps significantly |
-| E8 Hybrid/Improved | ~0.80-0.85 | Best achievable with all techniques |
+- `config/feature_mapping.json`: the 7 candidate mappings
+- `src/ids_xgb/pipeline.py`: stage orchestration, hashing, registry, E7 lock
+- `src/ids_xgb/fewshot.py`: split and nested label budgets
+- `src/ids_xgb/improvements.py`: shared E4/E8 runner
+- `src/ids_xgb/analysis.py`: ranking vs. operating-point analysis
+- `docs/ANALYSIS_PLAN.md`: pre-registered analysis plan
 
----
-
-## 9. Presentation Talking Points
-
-### For Your Professor:
-1. **Problem is real**: IoT security needs cross-domain transfer; labeled IoT data scarce
-2. **Methodology is rigorous**: DEV/SUPPLEMENTARY separation prevents overfitting to test set
-3. **Feature mapping is honest**: Explicit 7-feature overlap, no hallucinated equivalence
-4. **Cost-sensitive**: Real-world FP/FN costs drive threshold selection
-5. **Reproducible**: SHA256 hashes, frozen models, one-shot final evaluation
-6. **Comprehensive**: 9 experimental stages covering baselines → adaptation → improvements
-
-### What Makes This Project Strong:
-- ✅ **No data leakage** — strict protocol enforced by CLI
-- ✅ **Realistic costs** — FP=100, FN=1 reflects operational reality
-- ✅ **Ablation study** — E1-E8 systematically isolate each factor
-- ✅ **Modern techniques** — DANN, calibration, TTA, feature engineering
-- ✅ **Production-ready** — abstention mechanism, provenance tracking
-
----
-
-## 10. Repository Structure
-
-```
-ids-xgboost-cross-domain/
-├── config/
-│   ├── feature_mapping.json      # 7-feature explicit mapping
-│   ├── E0_smoke.json ... E8_improved.json
-├── src/ids_xgb/
-│   ├── cli.py                    # Main entry point
-│   ├── data.py                   # Loading, imputation, SHA256
-│   ├── experiment.py             # Training, evaluation, metrics
-│   ├── pipeline.py               # E0-E8 orchestration
-│   ├── matrix.py                 # E1-E4 scenarios
-│   ├── fewshot.py                # E7 budgeted adaptation
-│   ├── improvements.py           # E8 runner
-│   ├── adaptation.py             # Adaptive weighting, self-training
-│   ├── calibration.py            # Platt/Isotonic
-│   ├── hybrid.py                 # DANN+XGBoost
-│   ├── features.py               # Feature engineering
-│   ├── explanations.py           # TreeSHAP
-│   └── robustness.py             # Drift measurement
-├── pyproject.toml
-└── README.md
-```
-
----
-
-## 11. Key Files to Show Professor
-
-1. **`config/feature_mapping.json`** — The honest 7-feature overlap
-2. **`src/ids_xgb/data.py`** — Train-median imputation, SHA256, protocol
-3. **`src/ids_xgb/experiment.py`** — Cost-sensitive threshold, abstention
-4. **`src/ids_xgb/pipeline.py`** — E0-E8 orchestration with registry
-5. **`src/ids_xgb/hybrid.py`** — DANN+XGBoost architecture
-6. **`src/ids_xgb/cli.py`** — Commands enforcing protocol
-
----
-
-*Prepared for presentation on 2026-11-27*
-*Project: ids-xgboost-cross-domain*
+*Updated 2026-12-08.*
